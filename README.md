@@ -23,27 +23,31 @@ classdojo-export export-multimedia --student-id <student-id> --export-folder <ex
 Downloads every image/video attachment from a student's ClassDojo story feed
 into `<export-folder>`, laid out as:
 
-- `photos/` — every downloaded image/video.
-- `data/post_metadata.json` — one entry per post (sender, class, body text,
-  tags, like/comment counts, timestamps, and which file in `photos/` each
-  attachment was saved as).
-- `data/manifest.json` — maps attachment IDs to the file they were saved as,
-  so re-running the command later only downloads new posts.
-- `data/log.txt` — timestamped run history and full error details, since the
-  console output itself isn't saved anywhere once the terminal closes.
-- `data/video_candidates.json` — only created if an attachment looks like it
-  might be a video by some heuristic (type, contentType, file extension, or
-  an unrecognized JSON field mentioning "video") that isn't already handled.
-  Confirmed video attachments (`type: "video"`) download and render
-  normally; this file exists as a safety net for any future/unusual shape.
-- `feed/index.html` — an offline-viewable page recreating the story feed
-  (text, tags, photos/videos with poster thumbnails, sender/commenter
-  avatars, and comments) so you can browse it later without ClassDojo or an
-  internet connection. Avatars are downloaded into `feed/media/`;
-  photos/videos/thumbnails are referenced from `photos/` rather than
-  duplicated. Comments are fetched with one extra request per commented-on
-  post — only "class"-scoped posts support comments, so school-wide
-  announcements are skipped for that step.
+- `index.html` — an offline-viewable page recreating the story feed (text,
+  tags, photos/videos with poster thumbnails, sender/commenter avatars, and
+  comments) so you can browse it later without ClassDojo or an internet
+  connection. A "Show: All / Student / School" dropdown (top-right) filters
+  between individual/portfolio posts about your child ("Student") and
+  general class/school-wide posts ("School"). Comments are fetched with one
+  extra request per commented-on post — only "class"-scoped posts support
+  comments, so school-wide announcements are skipped for that step.
+- `photos/` — every downloaded image/video, referenced by `index.html`.
+- `metadata/post_metadata.json` — one entry per post (sender, class, body
+  text, tags, like/comment counts, timestamps, whether it's a
+  private/individual post about your child vs. a general class/school post,
+  and which file in `photos/` each attachment was saved as).
+- `metadata/manifest.json` — maps attachment IDs to the file they were saved
+  as, so re-running the command later only downloads new posts.
+- `metadata/log.txt` — timestamped run history and full error details, since
+  the console output itself isn't saved anywhere once the terminal closes.
+- `metadata/media/` — sender/commenter avatar images referenced by
+  `index.html` (not part of the regular attachment download).
+- `metadata/video_candidates.json` — only created if an attachment looks
+  like it might be a video by some heuristic (type, contentType, file
+  extension, or an unrecognized JSON field mentioning "video") that isn't
+  already handled. Confirmed video attachments (`type: "video"`) download
+  and render normally; this file exists as a safety net for any
+  future/unusual shape.
 
 **Finding the student ID**: open `https://home.classdojo.com/#/story/student/{studentId}`
 in a browser for the child you want to export — the ID in that URL is what

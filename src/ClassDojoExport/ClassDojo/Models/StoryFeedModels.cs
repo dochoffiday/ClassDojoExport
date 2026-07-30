@@ -41,6 +41,11 @@ public sealed class StoryFeedItem
     [JsonPropertyName("targetType")]
     public string? TargetType { get; set; }
 
+    /// <summary>True for individual/portfolio posts about one student; false for general
+    /// class/school-wide posts.</summary>
+    [JsonPropertyName("private")]
+    public bool Private { get; set; }
+
     [JsonPropertyName("senderName")]
     public string? SenderName { get; set; }
 

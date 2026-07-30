@@ -6,23 +6,25 @@ using Spectre.Console;
 namespace ClassDojoExport.Commands;
 
 /// <summary>
-/// Builds a self-contained, offline-viewable HTML page ("feed/index.html") that recreates the
-/// story feed: text, tags, photos/videos (referencing the already-downloaded files in
-/// "photos/"), and sender avatars (downloaded here into "feed/media/" since they aren't part
-/// of the regular attachment download).
+/// Builds a self-contained, offline-viewable HTML page ("index.html", at the export folder
+/// root) that recreates the story feed: text, tags, photos/videos (referencing the
+/// already-downloaded files in "photos/"), and sender avatars (downloaded here into
+/// "metadata/media/" since they aren't part of the regular attachment download).
 /// </summary>
 public static class FeedPageGenerator
 {
+    private const string DefaultTitle = "ClassDojo Story Feed";
+
     public static async Task GenerateAsync(
         ClassDojoApiClient client,
         string exportFolder,
         List<PostMetadataRecord> posts,
+        string? title,
         DateTimeOffset? startDate,
         DateTimeOffset? endDate,
         CancellationToken ct)
     {
-        var feedDir = Path.Combine(exportFolder, "feed");
-        var mediaDir = Path.Combine(feedDir, "media");
+        var mediaDir = Path.Combine(exportFolder, "metadata", "media");
         Directory.CreateDirectory(mediaDir);
 
         Dictionary<string, string> avatarFiles = [];
@@ -31,8 +33,9 @@ public static class FeedPageGenerator
             avatarFiles = await DownloadAvatarsAsync(client, mediaDir, posts, statusCtx, ct);
         });
 
-        var html = BuildHtml(posts, avatarFiles, startDate, endDate);
-        await File.WriteAllTextAsync(Path.Combine(feedDir, "index.html"), html, ct);
+        var resolvedTitle = string.IsNullOrWhiteSpace(title) ? DefaultTitle : title.Trim();
+        var html = BuildHtml(posts, avatarFiles, resolvedTitle, startDate, endDate);
+        await File.WriteAllTextAsync(Path.Combine(exportFolder, "index.html"), html, ct);
     }
 
     private static async Task<Dictionary<string, string>> DownloadAvatarsAsync(
@@ -88,6 +91,7 @@ public static class FeedPageGenerator
     private static string BuildHtml(
         List<PostMetadataRecord> posts,
         Dictionary<string, string> avatarFiles,
+        string title,
         DateTimeOffset? startDate,
         DateTimeOffset? endDate)
     {
@@ -97,13 +101,24 @@ public static class FeedPageGenerator
         sb.AppendLine("<head>");
         sb.AppendLine("<meta charset=\"utf-8\">");
         sb.AppendLine("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
-        sb.AppendLine("<title>ClassDojo Story Feed</title>");
+        sb.AppendLine($"<title>{Html(title)}</title>");
         sb.AppendLine("<style>").AppendLine(Css).AppendLine("</style>");
         sb.AppendLine("</head>");
         sb.AppendLine("<body>");
+
+        sb.AppendLine("<div class=\"filter-row\">");
+        sb.AppendLine("<label for=\"filter\">Show</label>");
+        sb.AppendLine("<select id=\"filter\">");
+        sb.AppendLine("<option value=\"all\" selected>All</option>");
+        sb.AppendLine("<option value=\"student\">Student</option>");
+        sb.AppendLine("<option value=\"school\">School</option>");
+        sb.AppendLine("</select>");
+        sb.AppendLine("<span id=\"filter-count\"></span>");
+        sb.AppendLine("</div>");
+
         sb.AppendLine("<main>");
-        sb.AppendLine("<h1>ClassDojo Story Feed</h1>");
-        sb.AppendLine($"<p class=\"range\">{Html(DescribeRange(startDate, endDate))} &middot; {posts.Count} posts</p>");
+        sb.AppendLine($"<h1>{Html(title)}</h1>");
+        sb.AppendLine($"<p class=\"range\">{Html(DescribeRange(posts, startDate, endDate))} &middot; {posts.Count} posts</p>");
 
         foreach (var post in posts.OrderByDescending(p => p.TimeUtc))
         {
@@ -111,28 +126,37 @@ public static class FeedPageGenerator
         }
 
         sb.AppendLine("</main>");
+        sb.AppendLine("<script>").AppendLine(FilterScript).AppendLine("</script>");
         sb.AppendLine("</body>");
         sb.AppendLine("</html>");
         return sb.ToString();
     }
 
-    private static string DescribeRange(DateTimeOffset? startDate, DateTimeOffset? endDate) =>
-        (startDate, endDate) switch
+    /// <summary>
+    /// Always shows a concrete date range: --start/--end when given, otherwise the
+    /// earliest/latest post actually in the feed.
+    /// </summary>
+    private static string DescribeRange(List<PostMetadataRecord> posts, DateTimeOffset? startDate, DateTimeOffset? endDate)
+    {
+        var effectiveStart = startDate ?? (posts.Count > 0 ? posts.Min(p => p.TimeUtc).ToLocalTime() : null);
+        var effectiveEnd = endDate ?? (posts.Count > 0 ? posts.Max(p => p.TimeUtc).ToLocalTime() : null);
+
+        if (effectiveStart is null || effectiveEnd is null)
         {
-            (null, null) => "All posts",
-            (not null, null) => $"From {startDate:MMM d, yyyy} onward",
-            (null, not null) => $"Through {endDate:MMM d, yyyy}",
-            (not null, not null) => $"{startDate:MMM d, yyyy} – {endDate:MMM d, yyyy}",
-        };
+            return "No posts found";
+        }
+
+        return $"{effectiveStart:MMM d, yyyy} – {effectiveEnd:MMM d, yyyy}";
+    }
 
     private static void AppendPost(StringBuilder sb, PostMetadataRecord post, Dictionary<string, string> avatarFiles)
     {
-        sb.AppendLine("<article class=\"post\">");
+        sb.AppendLine($"<article class=\"post\" data-private=\"{(post.IsPrivate ? "true" : "false")}\">");
         sb.AppendLine("<header class=\"post-header\">");
 
         if (post.HeaderAvatarUrl is not null && avatarFiles.TryGetValue(post.HeaderAvatarUrl, out var avatarFile))
         {
-            sb.AppendLine($"<img class=\"avatar\" src=\"media/{Html(Uri.EscapeDataString(avatarFile))}\" alt=\"\">");
+            sb.AppendLine($"<img class=\"avatar\" src=\"metadata/media/{Html(Uri.EscapeDataString(avatarFile))}\" alt=\"\">");
         }
         else
         {
@@ -167,11 +191,11 @@ public static class FeedPageGenerator
             sb.AppendLine("<div class=\"attachments\">");
             foreach (var attachment in post.Attachments)
             {
-                var src = $"../photos/{Uri.EscapeDataString(attachment.FileName)}";
+                var src = $"photos/{Uri.EscapeDataString(attachment.FileName)}";
                 if (attachment.Type?.Contains("video", StringComparison.OrdinalIgnoreCase) == true)
                 {
                     var poster = attachment.ThumbnailFileName is { Length: > 0 } thumb
-                        ? $" poster=\"{Html($"../photos/{Uri.EscapeDataString(thumb)}")}\""
+                        ? $" poster=\"{Html($"photos/{Uri.EscapeDataString(thumb)}")}\""
                         : "";
                     sb.AppendLine($"<video controls preload=\"metadata\"{poster} src=\"{Html(src)}\"></video>");
                 }
@@ -198,7 +222,7 @@ public static class FeedPageGenerator
 
                 if (comment.AvatarUrl is not null && avatarFiles.TryGetValue(comment.AvatarUrl, out var commentAvatarFile))
                 {
-                    sb.AppendLine($"<img class=\"avatar comment-avatar\" src=\"media/{Html(Uri.EscapeDataString(commentAvatarFile))}\" alt=\"\">");
+                    sb.AppendLine($"<img class=\"avatar comment-avatar\" src=\"metadata/media/{Html(Uri.EscapeDataString(commentAvatarFile))}\" alt=\"\">");
                 }
                 else
                 {
@@ -222,6 +246,29 @@ public static class FeedPageGenerator
 
     private static string Html(string? text) => System.Net.WebUtility.HtmlEncode(text ?? "");
 
+    private const string FilterScript = """
+        (function () {
+          var select = document.getElementById('filter');
+          var posts = Array.prototype.slice.call(document.querySelectorAll('.post'));
+          var countEl = document.getElementById('filter-count');
+
+          function applyFilter() {
+            var mode = select.value;
+            var visible = 0;
+            posts.forEach(function (post) {
+              var isPrivate = post.getAttribute('data-private') === 'true';
+              var show = mode === 'all' || (mode === 'student' && isPrivate) || (mode === 'school' && !isPrivate);
+              post.style.display = show ? '' : 'none';
+              if (show) visible++;
+            });
+            countEl.textContent = visible === posts.length ? '' : '(' + visible + ' of ' + posts.length + ' shown)';
+          }
+
+          select.addEventListener('change', applyFilter);
+          applyFilter();
+        })();
+        """;
+
     private const string Css = """
         :root { color-scheme: light dark; }
         * { box-sizing: border-box; }
@@ -241,6 +288,37 @@ public static class FeedPageGenerator
         main { max-width: 700px; margin: 0 auto; padding: 1.5rem 1rem 4rem; }
         h1 { text-align: center; margin-bottom: 0.25rem; }
         .range { text-align: center; color: #666; margin-top: 0; margin-bottom: 1.5rem; }
+        .filter-row {
+          position: fixed;
+          top: 0.6rem;
+          right: 0.6rem;
+          display: flex;
+          align-items: center;
+          gap: 0.3rem;
+          font-size: 0.7rem;
+          background: rgba(255, 255, 255, 0.92);
+          border: 1px solid #ddd;
+          border-radius: 999px;
+          padding: 0.2rem 0.5rem;
+          z-index: 10;
+        }
+        .filter-row label { color: #666; }
+        .filter-row select {
+          font: inherit;
+          font-size: 0.7rem;
+          padding: 0.05rem 0.2rem;
+          border-radius: 4px;
+          border: 1px solid #ccc;
+          background: #fff;
+          color: inherit;
+        }
+        #filter-count { color: #999; }
+        @media (prefers-color-scheme: dark) {
+          .filter-row { background: rgba(28, 32, 36, 0.92); border-color: #33383d; }
+          .filter-row label { color: #a0a0a0; }
+          .filter-row select { background: #1c2024; border-color: #33383d; }
+          #filter-count { color: #777; }
+        }
         .post {
           background: #fff;
           border: 1px solid #ddd;

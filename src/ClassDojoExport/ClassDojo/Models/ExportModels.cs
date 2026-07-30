@@ -21,6 +21,7 @@ public sealed record PostMetadataRecord(
     string? SenderName,
     string? ClassName,
     string? HeaderAvatarUrl,
+    bool IsPrivate,
     string? Body,
     string? StudentName,
     List<string> Tags,

@@ -31,6 +31,10 @@ public sealed class ExportMultimediaSettings : CommandSettings
     [Description("Only include posts on or before this date (e.g. 2026-05-20).")]
     public string? End { get; set; }
 
+    [CommandOption("--title <TITLE>")]
+    [Description("Heading to show on the feed page instead of the default \"ClassDojo Story Feed\".")]
+    public string? Title { get; set; }
+
     public override ValidationResult Validate()
     {
         if (string.IsNullOrWhiteSpace(StudentId))
@@ -84,14 +88,14 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
     protected override async Task<int> ExecuteAsync(CommandContext context, ExportMultimediaSettings settings, CancellationToken ct)
     {
         var photosDir = Path.Combine(settings.ExportFolder, "photos");
-        var dataDir = Path.Combine(settings.ExportFolder, "data");
+        var metadataDir = Path.Combine(settings.ExportFolder, "metadata");
         Directory.CreateDirectory(photosDir);
-        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(metadataDir);
 
         var startDate = ParseOrNull(settings.Start, endOfDay: false);
         var endDate = ParseOrNull(settings.End, endOfDay: true);
 
-        var logPath = Path.Combine(dataDir, "log.txt");
+        var logPath = Path.Combine(metadataDir, "log.txt");
         Log(logPath, $"Starting export-multimedia for student {settings.StudentId}" +
                       (startDate.HasValue ? $", start={startDate:yyyy-MM-dd HH:mm:ss}" : "") +
                       (endDate.HasValue ? $", end={endDate:yyyy-MM-dd HH:mm:ss}" : ""));
@@ -99,7 +103,7 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
         try
         {
             var authenticator = new ClassDojoAuthenticator();
-            var manifestPath = Path.Combine(dataDir, "manifest.json");
+            var manifestPath = Path.Combine(metadataDir, "manifest.json");
             var manifest = AttachmentManifest.TryLoad(manifestPath) ?? new AttachmentManifest();
 
             var cookies = await authenticator.GetSessionCookiesAsync(settings.ForceLogin, ct);
@@ -137,7 +141,7 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
 
             if (flaggedAttachments.Count > 0)
             {
-                var flaggedPath = Path.Combine(dataDir, "video_candidates.json");
+                var flaggedPath = Path.Combine(metadataDir, "video_candidates.json");
                 await File.WriteAllTextAsync(
                     flaggedPath,
                     JsonSerializer.Serialize(flaggedAttachments, new JsonSerializerOptions { WriteIndented = true }),
@@ -149,22 +153,22 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
                 Log(logPath, $"Flagged {flaggedAttachments.Count} possible video attachment(s); details in {flaggedPath}");
             }
 
-            var metadataPath = Path.Combine(dataDir, "post_metadata.json");
+            var metadataPath = Path.Combine(metadataDir, "post_metadata.json");
             await File.WriteAllTextAsync(
                 metadataPath,
                 JsonSerializer.Serialize(posts.OrderBy(p => p.TimeUtc), new JsonSerializerOptions { WriteIndented = true }),
                 ct);
 
-            var feedPath = Path.Combine(settings.ExportFolder, "feed", "index.html");
-            await FeedPageGenerator.GenerateAsync(client, settings.ExportFolder, posts, startDate, endDate, ct);
+            var feedPath = Path.Combine(settings.ExportFolder, "index.html");
+            await FeedPageGenerator.GenerateAsync(client, settings.ExportFolder, posts, settings.Title, startDate, endDate, ct);
             Log(logPath, $"Feed page written to {feedPath}");
 
             client.Dispose();
 
             AnsiConsole.MarkupLine($"[green]Done.[/] {items.Count} posts exported.");
-            AnsiConsole.MarkupLine($"Photos/videos in [blue]{photosDir}[/], metadata in [blue]{dataDir}[/]");
+            AnsiConsole.MarkupLine($"Photos/videos in [blue]{photosDir}[/], metadata in [blue]{metadataDir}[/]");
             AnsiConsole.MarkupLine($"Feed page: [blue]{feedPath}[/]");
-            Log(logPath, $"Completed: {items.Count} posts. Photos in {photosDir}, data in {dataDir}, feed in {feedPath}");
+            Log(logPath, $"Completed: {items.Count} posts. Photos in {photosDir}, metadata in {metadataDir}, feed in {feedPath}");
             return 0;
         }
         catch (Exception ex)
@@ -333,6 +337,7 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
                     item.SenderName,
                     item.ClassName,
                     item.HeaderAvatarUrl,
+                    item.Private,
                     item.Contents?.Body,
                     item.Contents?.StudentName,
                     TaggedStudentNames(item.Tags),
