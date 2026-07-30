@@ -128,8 +128,26 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
                 AnsiConsole.MarkupLine($"[yellow]No story feed items were found for this student{rangeNote}.[/]");
             }
 
-            var posts = await DownloadAttachmentsAsync(client, photosDir, items, manifest, ct);
+            var commentsByPostId = await FetchCommentsAsync(client, items, ct);
+            Log(logPath, $"Fetched comments for {commentsByPostId.Count} posts");
+
+            var (posts, flaggedAttachments) =
+                await DownloadAttachmentsAsync(client, photosDir, items, manifest, commentsByPostId, ct);
             manifest.Save(manifestPath);
+
+            if (flaggedAttachments.Count > 0)
+            {
+                var flaggedPath = Path.Combine(dataDir, "video_candidates.json");
+                await File.WriteAllTextAsync(
+                    flaggedPath,
+                    JsonSerializer.Serialize(flaggedAttachments, new JsonSerializerOptions { WriteIndented = true }),
+                    ct);
+
+                AnsiConsole.MarkupLine(
+                    $"[yellow]Found {flaggedAttachments.Count} attachment(s) that might be video - " +
+                    $"details saved to [blue]{flaggedPath}[/] for review.[/]");
+                Log(logPath, $"Flagged {flaggedAttachments.Count} possible video attachment(s); details in {flaggedPath}");
+            }
 
             var metadataPath = Path.Combine(dataDir, "post_metadata.json");
             await File.WriteAllTextAsync(
@@ -137,11 +155,16 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
                 JsonSerializer.Serialize(posts.OrderBy(p => p.TimeUtc), new JsonSerializerOptions { WriteIndented = true }),
                 ct);
 
+            var feedPath = Path.Combine(settings.ExportFolder, "feed", "index.html");
+            await FeedPageGenerator.GenerateAsync(client, settings.ExportFolder, posts, startDate, endDate, ct);
+            Log(logPath, $"Feed page written to {feedPath}");
+
             client.Dispose();
 
             AnsiConsole.MarkupLine($"[green]Done.[/] {items.Count} posts exported.");
             AnsiConsole.MarkupLine($"Photos/videos in [blue]{photosDir}[/], metadata in [blue]{dataDir}[/]");
-            Log(logPath, $"Completed: {items.Count} posts. Photos in {photosDir}, data in {dataDir}");
+            AnsiConsole.MarkupLine($"Feed page: [blue]{feedPath}[/]");
+            Log(logPath, $"Completed: {items.Count} posts. Photos in {photosDir}, data in {dataDir}, feed in {feedPath}");
             return 0;
         }
         catch (Exception ex)
@@ -194,14 +217,61 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
         return items;
     }
 
-    private static async Task<List<PostMetadataRecord>> DownloadAttachmentsAsync(
+    /// <summary>
+    /// Fetches comments for every "class"-scoped post that has any. School-wide posts have
+    /// never been observed with commenting enabled (commentButton is always "hidden" on them),
+    /// so they're skipped rather than guessing at an unconfirmed URL pattern for them.
+    /// </summary>
+    private static async Task<Dictionary<string, List<StoryComment>>> FetchCommentsAsync(
+        ClassDojoApiClient client, List<StoryFeedItem> items, CancellationToken ct)
+    {
+        var result = new Dictionary<string, List<StoryComment>>();
+        var candidates = items
+            .Where(i => i.TargetType == "class" && i.TargetId is not null && i.CommentCount > 0)
+            .ToList();
+
+        if (candidates.Count == 0)
+        {
+            return result;
+        }
+
+        await AnsiConsole.Status().StartAsync("Fetching comments...", async statusCtx =>
+        {
+            var index = 0;
+            foreach (var item in candidates)
+            {
+                index++;
+                statusCtx.Status($"Fetching comments... ({index}/{candidates.Count})");
+
+                try
+                {
+                    var comments = await client.GetCommentsAsync(item.TargetId!, item.Id, ct);
+                    if (comments.Count > 0)
+                    {
+                        result[item.Id] = comments;
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // Comments are supplementary; skip this post's comments rather than
+                    // aborting the whole export over one failed request.
+                }
+            }
+        });
+
+        return result;
+    }
+
+    private static async Task<(List<PostMetadataRecord> Posts, List<FlaggedAttachmentRecord> Flagged)> DownloadAttachmentsAsync(
         ClassDojoApiClient client,
         string photosDir,
         List<StoryFeedItem> items,
         AttachmentManifest manifest,
+        Dictionary<string, List<StoryComment>> commentsByPostId,
         CancellationToken ct)
     {
         var posts = new List<PostMetadataRecord>();
+        var flagged = new List<FlaggedAttachmentRecord>();
         var orderedItems = items.OrderBy(i => i.Time).ToList();
         var totalAttachments = Math.Max(orderedItems.Sum(i => i.Contents?.Attachments.Count ?? 0), 1);
 
@@ -217,6 +287,11 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
 
                 foreach (var attachment in item.Contents?.Attachments ?? [])
                 {
+                    if (VideoDetector.Detect(attachment) is { } reason)
+                    {
+                        flagged.Add(new FlaggedAttachmentRecord(item.Id, item.Time, item.SenderName, reason, attachment));
+                    }
+
                     if (string.IsNullOrEmpty(attachment.Path))
                     {
                         task.Increment(1);
@@ -228,9 +303,10 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
                     if (manifest.Downloaded.TryGetValue(attachmentKey, out var existingFile) &&
                         File.Exists(Path.Combine(photosDir, existingFile)))
                     {
+                        var existingThumb = await DownloadThumbnailIfPresentAsync(client, photosDir, attachment, existingFile, ct);
                         attachmentRecords.Add(new AttachmentMetadataRecord(
                             attachment.Id, attachment.Type, existingFile,
-                            attachment.Metadata?.Width, attachment.Metadata?.Height));
+                            attachment.Metadata?.Width, attachment.Metadata?.Height, existingThumb));
                         task.Increment(1);
                         continue;
                     }
@@ -240,28 +316,74 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
                     await client.DownloadAttachmentAsync(attachment.Path, destination, ct);
                     manifest.Downloaded[attachmentKey] = fileName;
 
+                    var thumbnailFileName = await DownloadThumbnailIfPresentAsync(client, photosDir, attachment, fileName, ct);
                     attachmentRecords.Add(new AttachmentMetadataRecord(
                         attachment.Id, attachment.Type, fileName,
-                        attachment.Metadata?.Width, attachment.Metadata?.Height));
+                        attachment.Metadata?.Width, attachment.Metadata?.Height, thumbnailFileName));
                     task.Increment(1);
                 }
+
+                var comments = commentsByPostId.TryGetValue(item.Id, out var storyComments)
+                    ? ToCommentRecords(storyComments)
+                    : [];
 
                 posts.Add(new PostMetadataRecord(
                     item.Id,
                     item.Time,
                     item.SenderName,
                     item.ClassName,
+                    item.HeaderAvatarUrl,
                     item.Contents?.Body,
                     item.Contents?.StudentName,
                     TaggedStudentNames(item.Tags),
                     item.LikeCount,
                     item.CommentCount,
-                    attachmentRecords));
+                    attachmentRecords,
+                    comments));
             }
         });
 
-        return posts;
+        return (posts, flagged);
     }
+
+    /// <summary>
+    /// Downloads a video's poster-frame thumbnail alongside it (named after the main file, e.g.
+    /// "clip.mp4" -> "clip.thumb.jpg") so the feed page can show it as a &lt;video poster&gt;
+    /// without needing network access. Safe to call every run - skips re-downloading if the
+    /// file's already there.
+    /// </summary>
+    private static async Task<string?> DownloadThumbnailIfPresentAsync(
+        ClassDojoApiClient client, string photosDir, StoryAttachment attachment, string mainFileName, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(attachment.ThumbnailPath))
+        {
+            return null;
+        }
+
+        var thumbnailFileName = $"{Path.GetFileNameWithoutExtension(mainFileName)}.thumb.jpg";
+        var destination = Path.Combine(photosDir, thumbnailFileName);
+
+        if (!File.Exists(destination))
+        {
+            try
+            {
+                await client.DownloadAttachmentAsync(attachment.ThumbnailPath, destination, ct);
+            }
+            catch
+            {
+                // A poster image is cosmetic; skip it rather than fail the export over it.
+                return null;
+            }
+        }
+
+        return thumbnailFileName;
+    }
+
+    private static List<CommentRecord> ToCommentRecords(List<StoryComment> comments) =>
+        comments
+            .Select(c => new CommentRecord($"{c.FirstName} {c.LastName}".Trim(), c.Body, c.CommentedAt, c.AvatarUrl))
+            .OrderBy(c => c.CommentedAt)
+            .ToList();
 
     private static List<string> TaggedStudentNames(List<StoryTag> tags) =>
         tags

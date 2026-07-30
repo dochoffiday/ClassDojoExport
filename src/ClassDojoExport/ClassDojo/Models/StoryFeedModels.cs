@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace ClassDojoExport.ClassDojo.Models;
@@ -34,11 +35,20 @@ public sealed class StoryFeedItem
     [JsonPropertyName("type")]
     public string? Type { get; set; }
 
+    [JsonPropertyName("targetId")]
+    public string? TargetId { get; set; }
+
+    [JsonPropertyName("targetType")]
+    public string? TargetType { get; set; }
+
     [JsonPropertyName("senderName")]
     public string? SenderName { get; set; }
 
     [JsonPropertyName("headerSubtext")]
     public string? ClassName { get; set; }
+
+    [JsonPropertyName("headerAvatarURL")]
+    public string? HeaderAvatarUrl { get; set; }
 
     [JsonPropertyName("likeCount")]
     public int LikeCount { get; set; }
@@ -92,11 +102,26 @@ public sealed class StoryAttachment
     [JsonPropertyName("type")]
     public string? Type { get; set; }
 
+    [JsonPropertyName("contentType")]
+    public string? ContentType { get; set; }
+
     [JsonPropertyName("path")]
     public string? Path { get; set; }
 
+    /// <summary>A JPG poster-frame URL, present on every observed video attachment.</summary>
+    [JsonPropertyName("thumbnailPath")]
+    public string? ThumbnailPath { get; set; }
+
     [JsonPropertyName("metadata")]
     public StoryAttachmentMetadata? Metadata { get; set; }
+
+    /// <summary>
+    /// Catches any JSON field not explicitly modeled above, so a never-seen video-specific
+    /// field (duration, thumbnail, a different URL property, etc.) isn't silently discarded -
+    /// it round-trips through here and can be dumped for inspection.
+    /// </summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? Extra { get; set; }
 }
 
 public sealed class StoryAttachmentMetadata

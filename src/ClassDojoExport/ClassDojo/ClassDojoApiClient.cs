@@ -90,6 +90,31 @@ public sealed class ClassDojoApiClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// Fetches comments for one post. Only meaningful for "class"-scoped posts - school-wide
+    /// posts have never been observed with commenting enabled, and there's no confirmed URL
+    /// pattern for fetching their comments if that assumption ever turns out wrong.
+    /// </summary>
+    public async Task<List<StoryComment>> GetCommentsAsync(string classId, string postId, CancellationToken ct)
+    {
+        var url = $"https://home.classdojo.com/api/dojoClass/{Uri.EscapeDataString(classId)}/storyFeed/{Uri.EscapeDataString(postId)}/comments?withStudentCommentsAndLikes=true";
+
+        using var response = await _http.GetAsync(url, ct);
+
+        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            throw new ClassDojoAuthException(
+                $"ClassDojo rejected the comments request with {(int)response.StatusCode} {response.StatusCode}. The session has likely expired.");
+        }
+
+        response.EnsureSuccessStatusCode();
+
+        var payload = await response.Content.ReadFromJsonAsync<CommentsResponse>(cancellationToken: ct)
+                      ?? throw new InvalidOperationException("Comments response could not be parsed.");
+
+        return payload.Items.Where(c => !c.Deleted).ToList();
+    }
+
     public async Task DownloadAttachmentAsync(string url, string destinationPath, CancellationToken ct)
     {
         using var response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);

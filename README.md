@@ -31,6 +31,19 @@ into `<export-folder>`, laid out as:
   so re-running the command later only downloads new posts.
 - `data/log.txt` — timestamped run history and full error details, since the
   console output itself isn't saved anywhere once the terminal closes.
+- `data/video_candidates.json` — only created if an attachment looks like it
+  might be a video by some heuristic (type, contentType, file extension, or
+  an unrecognized JSON field mentioning "video") that isn't already handled.
+  Confirmed video attachments (`type: "video"`) download and render
+  normally; this file exists as a safety net for any future/unusual shape.
+- `feed/index.html` — an offline-viewable page recreating the story feed
+  (text, tags, photos/videos with poster thumbnails, sender/commenter
+  avatars, and comments) so you can browse it later without ClassDojo or an
+  internet connection. Avatars are downloaded into `feed/media/`;
+  photos/videos/thumbnails are referenced from `photos/` rather than
+  duplicated. Comments are fetched with one extra request per commented-on
+  post — only "class"-scoped posts support comments, so school-wide
+  announcements are skipped for that step.
 
 **Finding the student ID**: open `https://home.classdojo.com/#/story/student/{studentId}`
 in a browser for the child you want to export — the ID in that URL is what
