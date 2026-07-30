@@ -136,7 +136,7 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
             Log(logPath, $"Fetched comments for {commentsByPostId.Count} posts");
 
             var (posts, flaggedAttachments) =
-                await DownloadAttachmentsAsync(client, photosDir, items, manifest, commentsByPostId, ct);
+                await DownloadAttachmentsAsync(client, photosDir, items, manifest, manifestPath, commentsByPostId, logPath, ct);
             manifest.Save(manifestPath);
 
             if (flaggedAttachments.Count > 0)
@@ -271,7 +271,9 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
         string photosDir,
         List<StoryFeedItem> items,
         AttachmentManifest manifest,
+        string manifestPath,
         Dictionary<string, List<StoryComment>> commentsByPostId,
+        string logPath,
         CancellationToken ct)
     {
         var posts = new List<PostMetadataRecord>();
@@ -288,9 +290,12 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
             {
                 index++;
                 var attachmentRecords = new List<AttachmentMetadataRecord>();
+                var attachmentIndex = 0;
 
                 foreach (var attachment in item.Contents?.Attachments ?? [])
                 {
+                    attachmentIndex++;
+
                     if (VideoDetector.Detect(attachment) is { } reason)
                     {
                         flagged.Add(new FlaggedAttachmentRecord(item.Id, item.Time, item.SenderName, reason, attachment));
@@ -307,7 +312,7 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
                     if (manifest.Downloaded.TryGetValue(attachmentKey, out var existingFile) &&
                         File.Exists(Path.Combine(photosDir, existingFile)))
                     {
-                        var existingThumb = await DownloadThumbnailIfPresentAsync(client, photosDir, attachment, existingFile, ct);
+                        var existingThumb = await DownloadThumbnailIfPresentAsync(client, photosDir, attachment, existingFile, logPath, ct);
                         attachmentRecords.Add(new AttachmentMetadataRecord(
                             attachment.Id, attachment.Type, existingFile,
                             attachment.Metadata?.Width, attachment.Metadata?.Height, existingThumb));
@@ -315,12 +320,13 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
                         continue;
                     }
 
-                    var fileName = BuildFileName(index, item, attachment);
+                    var fileName = BuildFileName(index, attachmentIndex, item, attachment);
                     var destination = Path.Combine(photosDir, fileName);
-                    await client.DownloadAttachmentAsync(attachment.Path, destination, ct);
+                    await DownloadWithRetryAsync(client, attachment.Path, destination, logPath, ct);
                     manifest.Downloaded[attachmentKey] = fileName;
+                    TrySaveManifest(manifest, manifestPath, logPath);
 
-                    var thumbnailFileName = await DownloadThumbnailIfPresentAsync(client, photosDir, attachment, fileName, ct);
+                    var thumbnailFileName = await DownloadThumbnailIfPresentAsync(client, photosDir, attachment, fileName, logPath, ct);
                     attachmentRecords.Add(new AttachmentMetadataRecord(
                         attachment.Id, attachment.Type, fileName,
                         attachment.Metadata?.Width, attachment.Metadata?.Height, thumbnailFileName));
@@ -358,7 +364,7 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
     /// file's already there.
     /// </summary>
     private static async Task<string?> DownloadThumbnailIfPresentAsync(
-        ClassDojoApiClient client, string photosDir, StoryAttachment attachment, string mainFileName, CancellationToken ct)
+        ClassDojoApiClient client, string photosDir, StoryAttachment attachment, string mainFileName, string logPath, CancellationToken ct)
     {
         if (string.IsNullOrEmpty(attachment.ThumbnailPath))
         {
@@ -372,7 +378,7 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
         {
             try
             {
-                await client.DownloadAttachmentAsync(attachment.ThumbnailPath, destination, ct);
+                await DownloadWithRetryAsync(client, attachment.ThumbnailPath, destination, logPath, ct);
             }
             catch
             {
@@ -382,6 +388,47 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
         }
 
         return thumbnailFileName;
+    }
+
+    /// <summary>
+    /// Saves the manifest after every successful download (not just once at the end), so a
+    /// crash partway through a large export doesn't lose track of everything downloaded so far
+    /// - a re-run then only picks up where it left off instead of starting over. Best-effort:
+    /// a save failure shouldn't abort an export that otherwise succeeded.
+    /// </summary>
+    private static void TrySaveManifest(AttachmentManifest manifest, string manifestPath, string logPath)
+    {
+        try
+        {
+            manifest.Save(manifestPath);
+        }
+        catch (Exception ex)
+        {
+            Log(logPath, $"Failed to save manifest checkpoint: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Retries a download a few times with a short backoff before giving up - ClassDojo's CDN
+    /// occasionally resets the connection mid-download over the course of a large export, and
+    /// that shouldn't abort the whole run when a second attempt would likely just succeed.
+    /// </summary>
+    private static async Task DownloadWithRetryAsync(
+        ClassDojoApiClient client, string url, string destination, string logPath, CancellationToken ct, int maxAttempts = 4)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await client.DownloadAttachmentAsync(url, destination, ct);
+                return;
+            }
+            catch (Exception ex) when (attempt < maxAttempts && ex is not OperationCanceledException)
+            {
+                Log(logPath, $"Download attempt {attempt} failed ({ex.GetType().Name}: {ex.Message}); retrying...");
+                await Task.Delay(TimeSpan.FromSeconds(attempt * 2), ct);
+            }
+        }
     }
 
     private static List<CommentRecord> ToCommentRecords(List<StoryComment> comments) =>
@@ -396,19 +443,22 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
             .Where(name => name.Length > 0)
             .ToList();
 
-    private static string BuildFileName(int index, StoryFeedItem item, StoryAttachment attachment)
+    private static string BuildFileName(int index, int attachmentIndex, StoryFeedItem item, StoryAttachment attachment)
     {
         var datePart = item.Time.ToString("yyyy-MM-dd");
         var extension = ResolveExtension(attachment);
 
+        // metadata.filename is frequently absent, so the snippet falls back to the post body -
+        // which is identical for every attachment on the same post. attachmentIndex is what
+        // actually guarantees uniqueness within a post; the snippet is just cosmetic.
         var snippetSource = attachment.Metadata?.Filename is { Length: > 0 } fileName
             ? Path.GetFileNameWithoutExtension(fileName)
             : item.Contents?.Body;
         var snippet = Sanitize(snippetSource);
 
         var baseName = snippet.Length > 0
-            ? $"{index:0000}_{datePart}_{snippet}"
-            : $"{index:0000}_{datePart}";
+            ? $"{index:0000}-{attachmentIndex}_{datePart}_{snippet}"
+            : $"{index:0000}-{attachmentIndex}_{datePart}";
 
         return $"{baseName}{extension}";
     }

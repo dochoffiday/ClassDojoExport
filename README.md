@@ -58,6 +58,13 @@ posts are included, e.g. `--start 2026-01-01 --end 2026-05-20`. A bare date
 (no time-of-day) is inclusive on both ends — `--end 2026-05-20` includes
 everything posted that day, not just up to midnight.
 
+**Resuming after a failure**: on a large export, a single flaky connection
+to ClassDojo's CDN is retried automatically (a few attempts with a short
+backoff) before giving up on that one file. If the whole run does die
+partway through, `metadata/manifest.json` is saved after every successful
+download (not just at the end), so simply running the same command again
+picks up where it left off instead of re-downloading everything.
+
 ### Authentication
 
 The first time you run any command, a real Chromium window opens to
