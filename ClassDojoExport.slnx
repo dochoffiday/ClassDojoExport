@@ -1,0 +1,5 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ClassDojoExport/ClassDojoExport.csproj" />
+  </Folder>
+</Solution>
