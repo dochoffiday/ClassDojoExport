@@ -8,7 +8,7 @@ app.Configure(config =>
 
     config.AddCommand<ExportMultimediaCommand>("export-multimedia")
         .WithDescription("Downloads all media and post metadata from a student's ClassDojo story feed.")
-        .WithExample("export-multimedia", "abc123studentId", "C:\\exports\\alex");
+        .WithExample("export-multimedia", "--student-id", "abc123studentId", "--export-folder", "C:\\exports\\alex");
 });
 
 return await app.RunAsync(args);

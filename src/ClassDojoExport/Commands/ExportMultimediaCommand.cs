@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Text.Json;
 using ClassDojoExport.Auth;
 using ClassDojoExport.ClassDojo;
@@ -10,75 +11,182 @@ namespace ClassDojoExport.Commands;
 
 public sealed class ExportMultimediaSettings : CommandSettings
 {
-    [CommandArgument(0, "<student-id>")]
+    [CommandOption("--student-id <STUDENT_ID>")]
     [Description("The ClassDojo student ID whose story feed should be exported.")]
     public string StudentId { get; set; } = "";
 
-    [CommandArgument(1, "<export-folder>")]
+    [CommandOption("--export-folder <FOLDER>")]
     [Description("Folder to write downloaded media and metadata into. Created if missing.")]
     public string ExportFolder { get; set; } = "";
 
     [CommandOption("--force-login")]
     [Description("Ignore any cached session and force an interactive login.")]
     public bool ForceLogin { get; set; }
+
+    [CommandOption("--start <DATE>")]
+    [Description("Only include posts on or after this date (e.g. 2026-01-01).")]
+    public string? Start { get; set; }
+
+    [CommandOption("--end <DATE>")]
+    [Description("Only include posts on or before this date (e.g. 2026-05-20).")]
+    public string? End { get; set; }
+
+    public override ValidationResult Validate()
+    {
+        if (string.IsNullOrWhiteSpace(StudentId))
+        {
+            return ValidationResult.Error("--student-id is required.");
+        }
+
+        if (string.IsNullOrWhiteSpace(ExportFolder))
+        {
+            return ValidationResult.Error("--export-folder is required.");
+        }
+
+        if (Start is not null && !DateOption.TryParse(Start, endOfDay: false, out _))
+        {
+            return ValidationResult.Error($"Could not parse --start date '{Start}'. Try a format like 2026-01-01.");
+        }
+
+        if (End is not null && !DateOption.TryParse(End, endOfDay: true, out _))
+        {
+            return ValidationResult.Error($"Could not parse --end date '{End}'. Try a format like 2026-05-20.");
+        }
+
+        return ValidationResult.Success();
+    }
+}
+
+/// <summary>
+/// Parses --start/--end option values. A bare date (no time-of-day) is treated as the start
+/// of that day for --start and the end of that day for --end, so "--end 2026-05-20" includes
+/// everything posted on May 20th rather than stopping at midnight.
+/// </summary>
+internal static class DateOption
+{
+    public static bool TryParse(string text, bool endOfDay, out DateTimeOffset value)
+    {
+        if (!DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
+        {
+            value = default;
+            return false;
+        }
+
+        value = endOfDay && !text.Contains(':')
+            ? new DateTimeOffset(parsed.Year, parsed.Month, parsed.Day, 23, 59, 59, 999, parsed.Offset)
+            : parsed;
+        return true;
+    }
 }
 
 public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSettings>
 {
     protected override async Task<int> ExecuteAsync(CommandContext context, ExportMultimediaSettings settings, CancellationToken ct)
     {
-        Directory.CreateDirectory(settings.ExportFolder);
+        var photosDir = Path.Combine(settings.ExportFolder, "photos");
+        var dataDir = Path.Combine(settings.ExportFolder, "data");
+        Directory.CreateDirectory(photosDir);
+        Directory.CreateDirectory(dataDir);
 
-        var authenticator = new ClassDojoAuthenticator();
-        var manifestPath = Path.Combine(settings.ExportFolder, "manifest.json");
-        var manifest = AttachmentManifest.TryLoad(manifestPath) ?? new AttachmentManifest();
+        var startDate = ParseOrNull(settings.Start, endOfDay: false);
+        var endDate = ParseOrNull(settings.End, endOfDay: true);
 
-        var cookies = await authenticator.GetSessionCookiesAsync(settings.ForceLogin, ct);
-        var client = new ClassDojoApiClient(cookies);
+        var logPath = Path.Combine(dataDir, "log.txt");
+        Log(logPath, $"Starting export-multimedia for student {settings.StudentId}" +
+                      (startDate.HasValue ? $", start={startDate:yyyy-MM-dd HH:mm:ss}" : "") +
+                      (endDate.HasValue ? $", end={endDate:yyyy-MM-dd HH:mm:ss}" : ""));
 
-        List<StoryFeedItem> items;
         try
         {
-            items = await CollectFeedAsync(client, settings.StudentId, ct);
-        }
-        catch (ClassDojoAuthException)
-        {
-            AnsiConsole.MarkupLine("[yellow]Cached session was rejected; re-authenticating...[/]");
+            var authenticator = new ClassDojoAuthenticator();
+            var manifestPath = Path.Combine(dataDir, "manifest.json");
+            var manifest = AttachmentManifest.TryLoad(manifestPath) ?? new AttachmentManifest();
+
+            var cookies = await authenticator.GetSessionCookiesAsync(settings.ForceLogin, ct);
+            var client = new ClassDojoApiClient(cookies);
+
+            List<StoryFeedItem> items;
+            try
+            {
+                items = await CollectFeedAsync(client, settings.StudentId, startDate, endDate, ct);
+            }
+            catch (ClassDojoAuthException)
+            {
+                AnsiConsole.MarkupLine("[yellow]Cached session was rejected; re-authenticating...[/]");
+                Log(logPath, "Cached session was rejected; re-authenticating");
+                client.Dispose();
+                cookies = await authenticator.GetSessionCookiesAsync(forceLogin: true, ct);
+                client = new ClassDojoApiClient(cookies);
+                items = await CollectFeedAsync(client, settings.StudentId, startDate, endDate, ct);
+            }
+
+            Log(logPath, $"Fetched {items.Count} posts from story feed");
+
+            if (items.Count == 0)
+            {
+                var rangeNote = startDate.HasValue || endDate.HasValue ? " in the selected date range" : "";
+                AnsiConsole.MarkupLine($"[yellow]No story feed items were found for this student{rangeNote}.[/]");
+            }
+
+            var posts = await DownloadAttachmentsAsync(client, photosDir, items, manifest, ct);
+            manifest.Save(manifestPath);
+
+            var metadataPath = Path.Combine(dataDir, "post_metadata.json");
+            await File.WriteAllTextAsync(
+                metadataPath,
+                JsonSerializer.Serialize(posts.OrderBy(p => p.TimeUtc), new JsonSerializerOptions { WriteIndented = true }),
+                ct);
+
             client.Dispose();
-            cookies = await authenticator.GetSessionCookiesAsync(forceLogin: true, ct);
-            client = new ClassDojoApiClient(cookies);
-            items = await CollectFeedAsync(client, settings.StudentId, ct);
-        }
 
-        if (items.Count == 0)
+            AnsiConsole.MarkupLine($"[green]Done.[/] {items.Count} posts exported.");
+            AnsiConsole.MarkupLine($"Photos/videos in [blue]{photosDir}[/], metadata in [blue]{dataDir}[/]");
+            Log(logPath, $"Completed: {items.Count} posts. Photos in {photosDir}, data in {dataDir}");
+            return 0;
+        }
+        catch (Exception ex)
         {
-            AnsiConsole.MarkupLine("[yellow]No story feed items were found for this student.[/]");
+            Log(logPath, $"ERROR: {ex}");
+            throw;
         }
-
-        var posts = await DownloadAttachmentsAsync(client, settings.ExportFolder, items, manifest, ct);
-        manifest.Save(manifestPath);
-
-        var metadataPath = Path.Combine(settings.ExportFolder, "post_metadata.json");
-        await File.WriteAllTextAsync(
-            metadataPath,
-            JsonSerializer.Serialize(posts.OrderBy(p => p.TimeUtc), new JsonSerializerOptions { WriteIndented = true }),
-            ct);
-
-        client.Dispose();
-
-        AnsiConsole.MarkupLine($"[green]Done.[/] {items.Count} posts exported to [blue]{settings.ExportFolder}[/].");
-        AnsiConsole.MarkupLine($"Metadata written to [blue]{metadataPath}[/]");
-        return 0;
     }
 
+    private static void Log(string logPath, string message)
+    {
+        try
+        {
+            File.AppendAllText(logPath, $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}");
+        }
+        catch
+        {
+            // Logging is best-effort; never let a logging failure crash the export.
+        }
+    }
+
+    private static DateTimeOffset? ParseOrNull(string? text, bool endOfDay) =>
+        text is not null && DateOption.TryParse(text, endOfDay, out var value) ? value : null;
+
     private static async Task<List<StoryFeedItem>> CollectFeedAsync(
-        ClassDojoApiClient client, string studentId, CancellationToken ct)
+        ClassDojoApiClient client, string studentId, DateTimeOffset? startDate, DateTimeOffset? endDate, CancellationToken ct)
     {
         var items = new List<StoryFeedItem>();
         await AnsiConsole.Status().StartAsync("Fetching story feed...", async statusCtx =>
         {
             await foreach (var item in client.GetStoryFeedAsync(studentId, ct))
             {
+                if (endDate.HasValue && item.Time > endDate.Value)
+                {
+                    // Still newer than the cutoff; keep scanning without collecting it.
+                    continue;
+                }
+
+                if (startDate.HasValue && item.Time < startDate.Value)
+                {
+                    // The feed arrives newest-first, so once we're older than the start
+                    // cutoff, everything remaining will be too - stop paging altogether.
+                    break;
+                }
+
                 items.Add(item);
                 statusCtx.Status($"Fetching story feed... {items.Count} posts found");
             }
@@ -88,7 +196,7 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
 
     private static async Task<List<PostMetadataRecord>> DownloadAttachmentsAsync(
         ClassDojoApiClient client,
-        string exportFolder,
+        string photosDir,
         List<StoryFeedItem> items,
         AttachmentManifest manifest,
         CancellationToken ct)
@@ -118,7 +226,7 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
                     var attachmentKey = attachment.Id ?? attachment.Path;
 
                     if (manifest.Downloaded.TryGetValue(attachmentKey, out var existingFile) &&
-                        File.Exists(Path.Combine(exportFolder, existingFile)))
+                        File.Exists(Path.Combine(photosDir, existingFile)))
                     {
                         attachmentRecords.Add(new AttachmentMetadataRecord(
                             attachment.Id, attachment.Type, existingFile,
@@ -128,7 +236,7 @@ public sealed class ExportMultimediaCommand : AsyncCommand<ExportMultimediaSetti
                     }
 
                     var fileName = BuildFileName(index, item, attachment);
-                    var destination = Path.Combine(exportFolder, fileName);
+                    var destination = Path.Combine(photosDir, fileName);
                     await client.DownloadAttachmentAsync(attachment.Path, destination, ct);
                     manifest.Downloaded[attachmentKey] = fileName;
 

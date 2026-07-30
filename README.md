@@ -17,21 +17,29 @@ try it from source in the meantime.)
 ## Usage
 
 ```bash
-classdojo-export export-multimedia <student-id> <export-folder>
+classdojo-export export-multimedia --student-id <student-id> --export-folder <export-folder>
 ```
 
 Downloads every image/video attachment from a student's ClassDojo story feed
-into `<export-folder>`, plus:
+into `<export-folder>`, laid out as:
 
-- `post_metadata.json` — one entry per post (sender, class, body text, tags,
-  like/comment counts, timestamps, and which local file each attachment was
-  saved as).
-- `manifest.json` — maps attachment IDs to the file they were saved as, so
-  re-running the command later only downloads new posts.
+- `photos/` — every downloaded image/video.
+- `data/post_metadata.json` — one entry per post (sender, class, body text,
+  tags, like/comment counts, timestamps, and which file in `photos/` each
+  attachment was saved as).
+- `data/manifest.json` — maps attachment IDs to the file they were saved as,
+  so re-running the command later only downloads new posts.
+- `data/log.txt` — timestamped run history and full error details, since the
+  console output itself isn't saved anywhere once the terminal closes.
 
 **Finding the student ID**: open `https://home.classdojo.com/#/story/student/{studentId}`
 in a browser for the child you want to export — the ID in that URL is what
 the command expects.
+
+**Date filtering**: pass `--start`/`--end` (either or both) to limit which
+posts are included, e.g. `--start 2026-01-01 --end 2026-05-20`. A bare date
+(no time-of-day) is inclusive on both ends — `--end 2026-05-20` includes
+everything posted that day, not just up to midnight.
 
 ### Authentication
 
@@ -60,7 +68,7 @@ rebuilds, and reinstalls the global tool, then runs it with whatever
 arguments you pass after `--`:
 
 ```bash
-dotnet run update-and-run.cs -- export-multimedia <student-id> <export-folder>
+dotnet run update-and-run.cs -- export-multimedia --student-id <student-id> --export-folder <export-folder>
 ```
 
 ## Notes
