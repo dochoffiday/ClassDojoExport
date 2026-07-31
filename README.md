@@ -11,8 +11,8 @@ out of ClassDojo. Commands are added incrementally under one base app, e.g.
 dotnet tool install --global ClassDojoExport
 ```
 
-(Not published to nuget.org yet — see "Building/testing locally" below to
-try it from source in the meantime.)
+(See "Releasing" below if it's not published yet — you can also build from
+source in the meantime, per "Building/testing locally".)
 
 ## Usage
 
@@ -94,6 +94,45 @@ arguments you pass after `--`:
 ```bash
 dotnet run update-and-run.cs -- export-multimedia --student-id <student-id> --export-folder <export-folder>
 ```
+
+## Releasing
+
+[`.github/workflows/publish-nuget.yml`](.github/workflows/publish-nuget.yml)
+publishes to nuget.org automatically, using [Trusted Publishing](https://learn.microsoft.com/nuget/nuget-org/trusted-publishing)
+(OIDC) instead of a stored API key — GitHub Actions proves its identity to
+nuget.org per run and gets back a 1-hour API key, so there's no long-lived
+secret to leak or rotate. One-time setup:
+
+1. On nuget.org, go to your username menu → **Trusted Publishing** → add a
+   policy:
+   - **Repository Owner**: `dochoffiday`
+   - **Repository**: `ClassDojoExport`
+   - **Workflow File**: `publish-nuget.yml` (just the filename, not the
+     `.github/workflows/` path)
+   - **Environment**: leave blank (this workflow doesn't use one)
+2. In the GitHub repo, go to **Settings → Secrets and variables → Actions →
+   New repository secret**, name it `NUGET_USER`, and set it to your
+   nuget.org username (the profile name, not your email).
+3. The policy starts in a 7-day "pending" state until the first successful
+   publish locks it to this specific repo (prevents someone else recreating
+   a deleted repo of the same name later and hijacking the policy). If it
+   expires unused, just restart the 7-day window from the same page.
+
+Not seeing "Trusted Publishing" as an option on nuget.org yet? Microsoft is
+rolling it out gradually — fall back to a scoped API key (**API Keys →
+Create**, glob `ClassDojoExport*`) stored as a `NUGET_API_KEY` secret, and
+swap the workflow's push step back to `--api-key ${{ secrets.NUGET_API_KEY }}`.
+
+To publish a new version, push a tag:
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The workflow packs with that version (stripping the `v`) and pushes to
+nuget.org. You can also trigger it manually from the Actions tab
+(`workflow_dispatch`) and type the version in by hand.
 
 ## Notes
 
